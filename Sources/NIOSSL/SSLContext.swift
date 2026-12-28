@@ -255,6 +255,36 @@ private func clientPSKCallback(
     return UInt32(clientPSK.count)
 }
 
+/// The BoringSSL early callback, used by servers to look up TLS 1.3 pre-shared keys.
+private func tls13PreSharedKeySelectCertificateCallback(
+    clientHello: UnsafePointer<SSL_CLIENT_HELLO>?
+) -> ssl_select_cert_result_t {
+    guard let clientHello, let ssl = clientHello.pointee.ssl else {
+        preconditionFailure(
+            "SSL_CTX_set_select_certificate_cb was executed with an invalid client hello. Please file an issue."
+        )
+    }
+
+    guard #available(macOS 10.14.4, iOS 12.2, watchOS 5.2, tvOS 12.2, visionOS 1.0, *) else {
+        preconditionFailure("NIOSSLContext rejects TLS 1.3 pre-shared key server callbacks on this platform.")
+    }
+
+    let connection = SSLConnection.loadConnectionFromSSL(ssl)
+    return connection.selectTLS13PreSharedKeys(clientHello: ClientHello(borrowing: clientHello))
+}
+
+/// The BoringSSL info callback, used to record the selected TLS 1.3 pre-shared key.
+private func tls13PreSharedKeyInfoCallback(ssl: OpaquePointer?, type: CInt, value: CInt) {
+    guard let ssl, type & SSL_CB_HANDSHAKE_DONE != 0 else {
+        return
+    }
+
+    // The selected credential is only available while the handshake state exists, which it does during
+    // this callback.
+    let connection = SSLConnection.loadConnectionFromSSL(ssl)
+    connection.recordNegotiatedTLS13PreSharedKey()
+}
+
 private func sslContextCallback(ssl: OpaquePointer?, arg: UnsafeMutableRawPointer?) -> Int32 {
     guard let ssl = ssl else {
         preconditionFailure(
@@ -328,6 +358,8 @@ private func sslContextCallback(ssl: OpaquePointer?, arg: UnsafeMutableRawPointe
 public final class NIOSSLContext {
     fileprivate let sslContext: OpaquePointer
     private let callbackManager: CallbackManagerProtocol?
+    /// The TLS 1.3 pre-shared key settings, or `nil` if they aren't configured.
+    internal let tls13PreSharedKeySettings: TLSConfiguration.TLS13PreSharedKeySettings?
     private var keyLogManager: KeyLogCallbackManager?
     internal var pskClientConfigurationCallback: _NIOPSKClientIdentityProvider?
     internal var pskServerConfigurationCallback: _NIOPSKServerIdentityProvider?
@@ -340,173 +372,214 @@ public final class NIOSSLContext {
         callbackManager: CallbackManagerProtocol?
     ) throws {
         guard boringSSLIsInitialized else { fatalError("Failed to initialize BoringSSL") }
+
+        // Validate the TLS 1.3 pre-shared key configuration up front, so that invalid configurations fail before we
+        // do any other work.
+        let tls13PreSharedKeySettings = try configuration.resolveTLS13PreSharedKeySettings()
+
         guard let context = SSL_CTX_new(TLS_method()) else {
             fatalError("Failed to create new BoringSSL context")
         }
 
-        let minTLSVersion: CInt
-        switch configuration.minimumTLSVersion {
-        case .tlsv13:
-            minTLSVersion = TLS1_3_VERSION
-        case .tlsv12:
-            minTLSVersion = TLS1_2_VERSION
-        case .tlsv11:
-            minTLSVersion = TLS1_1_VERSION
-        case .tlsv1:
-            minTLSVersion = TLS1_VERSION
-        }
-        var returnCode = SSL_CTX_set_min_proto_version(context, UInt16(minTLSVersion))
-        precondition(1 == returnCode)
-
-        let maxTLSVersion: CInt
-
-        switch configuration.maximumTLSVersion {
-        case .some(.tlsv1):
-            maxTLSVersion = TLS1_VERSION
-        case .some(.tlsv11):
-            maxTLSVersion = TLS1_1_VERSION
-        case .some(.tlsv12):
-            maxTLSVersion = TLS1_2_VERSION
-        case .some(.tlsv13), .none:
-            // Unset defaults to TLS1.3 for now. BoringSSL's default is TLS 1.2.
-            maxTLSVersion = TLS1_3_VERSION
-        }
-        returnCode = SSL_CTX_set_max_proto_version(context, UInt16(maxTLSVersion))
-        precondition(1 == returnCode)
-
-        // Cipher suites. We just pass this straight to BoringSSL.
-        returnCode = SSL_CTX_set_cipher_list(context, configuration.cipherSuites)
-        precondition(1 == returnCode)
-
-        // Curves list.
-        let groupIDs = resolveGroupIDs(for: configuration.curves)
-        returnCode =
-            groupIDs
-            .withUnsafeBufferPointer { algo in
-                SSL_CTX_set1_group_ids(context, algo.baseAddress, algo.count)
-            }
-        if returnCode != 1 {
-            let errorStack = BoringSSLError.buildErrorStack()
-            throw BoringSSLError.unknownError(errorStack)
-        }
-
-        // Set the PSK Client Configuration callback.
-        if let pskClientConfigurationsCallback = configuration._pskClientIdentityProvider {
-            self.pskClientConfigurationCallback = pskClientConfigurationsCallback
-            SSL_CTX_set_psk_client_callback(context, clientPSKCallback)
-        }
-
-        // Set the PSK Server Configuration callback.
-        if let pskServerConfigurationCallback = configuration._pskServerIdentityProvider {
-            self.pskServerConfigurationCallback = pskServerConfigurationCallback
-            SSL_CTX_set_psk_server_callback(context, serverPSKCallback)
-        }
-
-        // Set the SSL Context Configuration callback.
-        // The state is managed on the connection.
-        //
-        // The same BoringSSL cert_cb slot serves both roles, so install the trampoline if either
-        // the server-side context callback or the client-side certificate-request callback is set.
-        if configuration.sslContextCallback != nil || configuration.clientCertificateRequestCallback != nil {
-            SSL_CTX_set_cert_cb(context, sslContextCallback, nil)
-        }
-
-        // Set the hint no matter if it is client or server side.
-        if let pskHint = configuration.pskHint {
-            SSL_CTX_use_psk_identity_hint(context, pskHint)
-        }
-
-        // On non-Linux platforms, when using the platform default trust roots, we make use of a
-        // custom verify callback. If we have also been presented with additional trust roots of
-        // type `.file`, we take the opportunity now to load them in memory to avoid doing so
-        // repeatedly on the request path.
-        //
-        // However, to avoid closely coupling this code with other parts (e.g. the platform-specific
-        // concerns, and the defaulting of `trustRoots` to `.default` when `nil`), we unilaterally
-        // convert any `additionalTrustRoots` of type `.file` to `.certificates`.
+        // Until every stored property is initialized, deinit won't run, so we must free the context ourselves if
+        // configuring it fails. Nothing can throw after that.
         var configuration = configuration
-        configuration.additionalTrustRoots = try configuration.additionalTrustRoots.map { trustRoots in
-            switch trustRoots {
-            case .file(let path):
-                return .certificates(try NIOSSLCertificate.fromPEMFile(path))
-            default:
-                return trustRoots
+        do {
+            // TLS 1.3 pre-shared keys require TLS 1.3, so we clamp the minimum version. The maximum version has been
+            // validated already.
+            let effectiveMinimumTLSVersion: TLSVersion
+            if tls13PreSharedKeySettings == nil {
+                effectiveMinimumTLSVersion = configuration.minimumTLSVersion
+            } else {
+                effectiveMinimumTLSVersion = .tlsv13
             }
-        }
 
-        // Configure certificate validation
-        try NIOSSLContext.configureCertificateValidation(
-            context: context,
-            verification: configuration.certificateVerification,
-            trustRoots: configuration.trustRoots,
-            additionalTrustRoots: configuration.additionalTrustRoots,
-            sendCANames: configuration.sendCANameList
-        )
+            let minTLSVersion: CInt
+            switch effectiveMinimumTLSVersion {
+            case .tlsv13:
+                minTLSVersion = TLS1_3_VERSION
+            case .tlsv12:
+                minTLSVersion = TLS1_2_VERSION
+            case .tlsv11:
+                minTLSVersion = TLS1_1_VERSION
+            case .tlsv1:
+                minTLSVersion = TLS1_VERSION
+            }
+            var returnCode = SSL_CTX_set_min_proto_version(context, UInt16(minTLSVersion))
+            precondition(1 == returnCode)
 
-        // Configure verification algorithms
-        if let verifySignatureAlgorithms = configuration.verifySignatureAlgorithms {
+            let maxTLSVersion: CInt
+
+            switch configuration.maximumTLSVersion {
+            case .some(.tlsv1):
+                maxTLSVersion = TLS1_VERSION
+            case .some(.tlsv11):
+                maxTLSVersion = TLS1_1_VERSION
+            case .some(.tlsv12):
+                maxTLSVersion = TLS1_2_VERSION
+            case .some(.tlsv13), .none:
+                // Unset defaults to TLS1.3 for now. BoringSSL's default is TLS 1.2.
+                maxTLSVersion = TLS1_3_VERSION
+            }
+            returnCode = SSL_CTX_set_max_proto_version(context, UInt16(maxTLSVersion))
+            precondition(1 == returnCode)
+
+            // Cipher suites. We just pass this straight to BoringSSL.
+            returnCode = SSL_CTX_set_cipher_list(context, configuration.cipherSuites)
+            precondition(1 == returnCode)
+
+            // Curves list.
+            let groupIDs = resolveGroupIDs(for: configuration.curves)
             returnCode =
-                verifySignatureAlgorithms
-                .map { $0.rawValue }
+                groupIDs
                 .withUnsafeBufferPointer { algo in
-                    SSL_CTX_set_verify_algorithm_prefs(context, algo.baseAddress, algo.count)
+                    SSL_CTX_set1_group_ids(context, algo.baseAddress, algo.count)
                 }
             if returnCode != 1 {
                 let errorStack = BoringSSLError.buildErrorStack()
                 throw BoringSSLError.unknownError(errorStack)
             }
-        }
 
-        // Configure signing algorithms
-        if let signingSignatureAlgorithms = configuration.resolvedSigningSignatureAlgorithms {
-            returnCode =
-                signingSignatureAlgorithms
-                .map { $0.rawValue }
-                .withUnsafeBufferPointer { algo in
-                    SSL_CTX_set_signing_algorithm_prefs(context, algo.baseAddress, algo.count)
-                }
-            if returnCode != 1 {
-                let errorStack = BoringSSLError.buildErrorStack()
-                throw BoringSSLError.unknownError(errorStack)
+            // Set the PSK Client Configuration callback.
+            if let pskClientConfigurationsCallback = configuration._pskClientIdentityProvider {
+                self.pskClientConfigurationCallback = pskClientConfigurationsCallback
+                SSL_CTX_set_psk_client_callback(context, clientPSKCallback)
             }
-        }
 
-        // If we were given a certificate chain to use, load it and its associated private key. Before
-        // we do, set up a passphrase callback if we need to.
-        if let callbackManager = callbackManager {
-            SSL_CTX_set_default_passwd_cb(
-                context,
-                { globalBoringSSLPassphraseCallback(buf: $0, size: $1, rwflag: $2, u: $3) }
-            )
-            SSL_CTX_set_default_passwd_cb_userdata(
-                context,
-                Unmanaged.passUnretained(callbackManager as AnyObject).toOpaque()
-            )
-        }
+            // Set the PSK Server Configuration callback.
+            if let pskServerConfigurationCallback = configuration._pskServerIdentityProvider {
+                self.pskServerConfigurationCallback = pskServerConfigurationCallback
+                SSL_CTX_set_psk_server_callback(context, serverPSKCallback)
+            }
 
-        let handle = UnsafeKeyAndChainTarget.sslContext(context)
-        try handle.useCertificateChain(configuration.certificateChain)
+            // Set the SSL Context Configuration callback.
+            // The state is managed on the connection.
+            //
+            // The same BoringSSL cert_cb slot serves both roles, so install the trampoline if either
+            // the server-side context callback or the client-side certificate-request callback is set.
+            if configuration.sslContextCallback != nil || configuration.clientCertificateRequestCallback != nil {
+                SSL_CTX_set_cert_cb(context, sslContextCallback, nil)
+            }
 
-        if let pkey = configuration.privateKey {
-            try handle.usePrivateKeySource(pkey)
-        }
+            // Set the hint no matter if it is client or server side.
+            if let pskHint = configuration.pskHint {
+                SSL_CTX_use_psk_identity_hint(context, pskHint)
+            }
 
-        if configuration.encodedApplicationProtocols.count > 0 {
-            try NIOSSLContext.setAlpnProtocols(configuration.encodedApplicationProtocols, context: context)
-            NIOSSLContext.setAlpnCallback(context: context)
-        }
+            // On non-Linux platforms, when using the platform default trust roots, we make use of a
+            // custom verify callback. If we have also been presented with additional trust roots of
+            // type `.file`, we take the opportunity now to load them in memory to avoid doing so
+            // repeatedly on the request path.
+            //
+            // However, to avoid closely coupling this code with other parts (e.g. the platform-specific
+            // concerns, and the defaulting of `trustRoots` to `.default` when `nil`), we unilaterally
+            // convert any `additionalTrustRoots` of type `.file` to `.certificates`.
+            configuration.additionalTrustRoots = try configuration.additionalTrustRoots.map { trustRoots in
+                switch trustRoots {
+                case .file(let path):
+                    return .certificates(try NIOSSLCertificate.fromPEMFile(path))
+                default:
+                    return trustRoots
+                }
+            }
 
-        // Add a key log callback.
-        if let keyLogCallback = configuration.keyLogCallback {
-            self.keyLogManager = KeyLogCallbackManager(callback: keyLogCallback)
-            try NIOSSLContext.setKeylogCallback(context: context)
-        } else {
-            self.keyLogManager = nil
+            // Configure certificate validation.
+            //
+            // PSK-only clients must not set SSL_VERIFY_PEER: BoringSSL treats that as willingness to accept
+            // certificate-authenticated servers. As certificates are never accepted, we skip this entirely. That also
+            // applies to servers using this context, which is fine: PSK-only servers never request client certificates.
+            let isPreSharedKeyOnlyClient = tls13PreSharedKeySettings?.isPreSharedKeyOnlyClient ?? false
+            if !isPreSharedKeyOnlyClient {
+                try NIOSSLContext.configureCertificateValidation(
+                    context: context,
+                    verification: configuration.certificateVerification,
+                    trustRoots: configuration.trustRoots,
+                    additionalTrustRoots: configuration.additionalTrustRoots,
+                    sendCANames: configuration.sendCANameList
+                )
+            }
+
+            // Configure verification algorithms
+            if let verifySignatureAlgorithms = configuration.verifySignatureAlgorithms {
+                returnCode =
+                    verifySignatureAlgorithms
+                    .map { $0.rawValue }
+                    .withUnsafeBufferPointer { algo in
+                        SSL_CTX_set_verify_algorithm_prefs(context, algo.baseAddress, algo.count)
+                    }
+                if returnCode != 1 {
+                    let errorStack = BoringSSLError.buildErrorStack()
+                    throw BoringSSLError.unknownError(errorStack)
+                }
+            }
+
+            // Configure signing algorithms
+            if let signingSignatureAlgorithms = configuration.resolvedSigningSignatureAlgorithms {
+                returnCode =
+                    signingSignatureAlgorithms
+                    .map { $0.rawValue }
+                    .withUnsafeBufferPointer { algo in
+                        SSL_CTX_set_signing_algorithm_prefs(context, algo.baseAddress, algo.count)
+                    }
+                if returnCode != 1 {
+                    let errorStack = BoringSSLError.buildErrorStack()
+                    throw BoringSSLError.unknownError(errorStack)
+                }
+            }
+
+            // If we were given a certificate chain to use, load it and its associated private key. Before
+            // we do, set up a passphrase callback if we need to.
+            if let callbackManager = callbackManager {
+                SSL_CTX_set_default_passwd_cb(
+                    context,
+                    { globalBoringSSLPassphraseCallback(buf: $0, size: $1, rwflag: $2, u: $3) }
+                )
+                SSL_CTX_set_default_passwd_cb_userdata(
+                    context,
+                    Unmanaged.passUnretained(callbackManager as AnyObject).toOpaque()
+                )
+            }
+
+            let handle = UnsafeKeyAndChainTarget.sslContext(context)
+            try handle.useCertificateChain(configuration.certificateChain)
+
+            if let pkey = configuration.privateKey {
+                try handle.usePrivateKeySource(pkey)
+            }
+
+            if configuration.encodedApplicationProtocols.count > 0 {
+                try NIOSSLContext.setAlpnProtocols(configuration.encodedApplicationProtocols, context: context)
+                NIOSSLContext.setAlpnCallback(context: context)
+            }
+
+            // Configure TLS 1.3 pre-shared keys. Both clients and servers add them to each connection once their callback
+            // has completed, so there's nothing to add to the context.
+            if let tls13PreSharedKeySettings {
+                SSL_CTX_set_info_callback(context, tls13PreSharedKeyInfoCallback)
+
+                if tls13PreSharedKeySettings.serverCallback != nil {
+                    // Servers look up pre-shared keys from the ClientHello, in the early callback.
+                    SSL_CTX_set_select_certificate_cb(context, tls13PreSharedKeySelectCertificateCallback)
+
+                    // Tickets from PSK handshakes resume without re-checking the PSK, so we don't issue them.
+                    SSL_CTX_set_options(context, UInt32(SSL_OP_NO_TICKET))
+                }
+            }
+
+            // Add a key log callback.
+            if let keyLogCallback = configuration.keyLogCallback {
+                self.keyLogManager = KeyLogCallbackManager(callback: keyLogCallback)
+                try NIOSSLContext.setKeylogCallback(context: context)
+            }
+        } catch {
+            SSL_CTX_free(context)
+            throw error
         }
 
         self.sslContext = context
         self.configuration = configuration
         self.callbackManager = callbackManager
+        self.tls13PreSharedKeySettings = tls13PreSharedKeySettings
 
         // Always make it possible to get from an SSL_CTX structure back to this.
         let ptrToSelf = Unmanaged.passUnretained(self).toOpaque()
@@ -857,6 +930,16 @@ extension NIOSSLContext {
 }
 
 extension NIOSSLContext {
+    /// Calls `body` with the underlying `SSL_CTX`, keeping this context alive until `body` returns.
+    ///
+    /// This is for tests that need to inspect or adjust the BoringSSL configuration. The pointer must not escape
+    /// `body`.
+    internal func _testOnly_withUnsafeSSLContext<Result>(_ body: (OpaquePointer) throws -> Result) rethrows -> Result {
+        try withExtendedLifetime(self) {
+            try body(self.sslContext)
+        }
+    }
+
     /// Exposes the CA Name list count from BoringSSL's STACK_OF(X509_NAME)
     func getX509NameListCount() -> Int {
         guard let caNameList = SSL_CTX_get_client_CA_list(self.sslContext) else {

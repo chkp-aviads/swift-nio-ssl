@@ -1,4 +1,4 @@
-// swift-tools-version:6.1
+// swift-tools-version:6.2
 //===----------------------------------------------------------------------===//
 //
 // This source file is part of the SwiftNIO open source project
@@ -22,7 +22,7 @@ import PackageDescription
 // Sources/CNIOBoringSSL directory. The source repository is at
 // https://boringssl.googlesource.com/boringssl.
 //
-// BoringSSL Commit: 8eb25be6fa18d475291122887a7bccd3762ff236
+// BoringSSL Commit: f4fa657fc07c4a3741fc0bfd03905d7c84d147af
 
 /// This function generates the dependencies we want to express.
 ///
@@ -66,6 +66,14 @@ let strictConcurrencySettings: [SwiftSetting] = {
     return initialSettings
 }()
 
+// The Language Steering Group has promised that they won't break the APIs that currently exist under this
+// "experimental" feature flag without two subsequent releases. We assume they will respect that promise, so we enable
+// this here. For more, see:
+// https://forums.swift.org/t/experimental-support-for-lifetime-dependencies-in-swift-6-2-and-beyond/78638
+let lifetimesSettings: [SwiftSetting] = [
+    .enableExperimentalFeature("Lifetimes")
+]
+
 // swift-format-ignore: NoBlockComments
 let package = Package(
     name: "swift-nio-ssl",
@@ -78,7 +86,9 @@ let package = Package(
     targets: [
         .target(
             name: "CNIOBoringSSL",
+            exclude: ["CMakeLists.txt"],
             cSettings: [
+                .define("_BSD_SOURCE"),
                 .define("_GNU_SOURCE"),
                 .define("_POSIX_C_SOURCE", to: "200112L"),
                 .define("_DARWIN_C_SOURCE"),
@@ -101,6 +111,7 @@ let package = Package(
             dependencies: [
                 "CNIOBoringSSL"
             ],
+            exclude: ["CMakeLists.txt"],
             cSettings: [
                 .define("_GNU_SOURCE")
             ]
@@ -115,9 +126,9 @@ let package = Package(
                 .product(name: "NIOConcurrencyHelpers", package: "swift-nio"),
                 .product(name: "NIOTLS", package: "swift-nio"),
             ],
-            exclude: includePrivacyManifest ? [] : ["PrivacyInfo.xcprivacy"],
+            exclude: includePrivacyManifest ? ["CMakeLists.txt"] : ["CMakeLists.txt", "PrivacyInfo.xcprivacy"],
             resources: includePrivacyManifest ? [.copy("PrivacyInfo.xcprivacy")] : [],
-            swiftSettings: strictConcurrencySettings
+            swiftSettings: strictConcurrencySettings + lifetimesSettings
         ),
         .executableTarget(
             name: "NIOTLSServer",

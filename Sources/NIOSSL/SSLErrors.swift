@@ -87,6 +87,24 @@ public enum NIOSSLError: Error {
     case unableToValidateCertificate
     case cannotFindPeerIP
     case readInInvalidTLSState
+    /// The TLS connection closed without a `close_notify` alert.
+    ///
+    /// TLS authenticates application data, but TCP FIN and RST packets are not authenticated.
+    /// A well behaved peer sends an encrypted `close_notify` so the other side can distinguish a
+    /// genuine close from a truncation attack. This error is reported when the TCP connection ends
+    /// without that alert (a ragged EOF).
+    ///
+    /// Whether this is a security problem depends on the application protocol:
+    ///
+    /// - HTTP/2 and WebSocket are always framed, so this error is safe to ignore.
+    /// - HTTP/1.1 with a `Content-Length` header or `Transfer-Encoding: chunked` is also framed,
+    ///   so this error is safe to ignore.
+    /// - HTTP/1 with EOF framing (neither `Content-Length` nor chunked encoding) is not safe to
+    ///   ignore: the message ends at connection close, so a truncation attack cannot be told apart
+    ///   from a complete response.
+    ///
+    /// NIOSSL reports this error because it does not know which protocol you are speaking.
+    /// Higher level clients that understand framing can suppress it except for EOF framed HTTP/1.
     case uncleanShutdown
 }
 
@@ -139,6 +157,10 @@ extension BoringSSLError {
             // This is a terrible hack: we can't add cases to this enum, so we can't represent
             // this directly. In all cases this should be the same as wantCertificateVerify, so we'll just use that.
             return .wantCertificateVerify
+        case SSL_ERROR_PENDING_CERTIFICATE:
+            // As above, we can't add a case for this. It's semantically equivalent to waiting for a certificate
+            // lookup, so we use that.
+            return .wantX509Lookup
         case SSL_ERROR_SSL:
             return .sslError(buildErrorStack())
         default:
@@ -199,6 +221,9 @@ extension NIOSSLExtraError {
         case invalidSNIHostname
         case unknownPrivateKeyFileType
         case noForwardProgress
+        case invalidTLS13PreSharedKey
+        case invalidTLS13PreSharedKeyConfiguration
+        case failedToLoadPublicKey
     }
 }
 
@@ -241,6 +266,33 @@ extension NIOSSLExtraError {
     /// it would potentially spin loop indefinitely.
     static let noForwardProgress = NIOSSLExtraError(baseError: .noForwardProgress, description: nil)
 
+    /// A ``NIOTLS13PreSharedKey`` could not be created because its parameters are invalid.
+    public static let invalidTLS13PreSharedKey = NIOSSLExtraError(
+        baseError: .invalidTLS13PreSharedKey,
+        description: nil
+    )
+
+    /// The TLS 1.3 pre-shared key settings of a ``TLSConfiguration`` conflict with other settings.
+    public static let invalidTLS13PreSharedKeyConfiguration = NIOSSLExtraError(
+        baseError: .invalidTLS13PreSharedKeyConfiguration,
+        description: nil
+    )
+
+    @inline(never)
+    internal static func invalidTLS13PreSharedKey(reason: String) -> NIOSSLExtraError {
+        let description = "Invalid TLS 1.3 pre-shared key: \(reason)"
+        return NIOSSLExtraError(baseError: .invalidTLS13PreSharedKey, description: description)
+    }
+
+    @inline(never)
+    internal static func invalidTLS13PreSharedKeyConfiguration(reason: String) -> NIOSSLExtraError {
+        let description = "Invalid TLS 1.3 pre-shared key configuration: \(reason)"
+        return NIOSSLExtraError(baseError: .invalidTLS13PreSharedKeyConfiguration, description: description)
+    }
+
+    /// The bytes couldn't be parsed as a supported public key.
+    internal static let failedToLoadPublicKey = NIOSSLExtraError(baseError: .failedToLoadPublicKey, description: nil)
+
     @inline(never)
     internal static func failedToValidateHostname(expectedName: String) -> NIOSSLExtraError {
         let description = "Couldn't find \(expectedName) in certificate from peer"
@@ -263,6 +315,12 @@ extension NIOSSLExtraError {
     internal static func unknownPrivateKeyFileType(path: String) -> NIOSSLExtraError {
         let description = "Unknown private key file type for \(path)"
         return NIOSSLExtraError(baseError: .unknownPrivateKeyFileType, description: description)
+    }
+
+    @inline(never)
+    internal static func failedToLoadPublicKey(reason: String) -> NIOSSLExtraError {
+        let description = "Couldn't load the public key: \(reason)"
+        return NIOSSLExtraError(baseError: .failedToLoadPublicKey, description: description)
     }
 }
 

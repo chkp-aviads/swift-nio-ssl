@@ -68,7 +68,9 @@ where Bytes.Element == UInt8 {
             try self.userCallback { passphraseBytes in
                 // If we don't have enough space for the passphrase plus NUL, bail out.
                 guard passphraseBytes.count < buffer.count else { return }
-                _ = buffer.initialize(from: passphraseBytes.lazy.map { CChar($0) })
+                // CChar is signed on some platforms, so a value-preserving conversion traps on bytes >= 0x80.
+                // Copy the bit pattern instead.
+                _ = buffer.initialize(from: passphraseBytes.lazy.map { CChar(truncatingIfNeeded: $0) })
                 count = CInt(passphraseBytes.count)
 
                 // We need to add a NUL terminator, in case the user did not.
@@ -455,12 +457,21 @@ extension NIOSSLPrivateKey: Hashable {
     public func hash(into hasher: inout Hasher) {
         switch self.representation {
         case .native(let ref):
-            // Sadly, BoringSSL doesn't provide us with a nice key hashing function. We therefore have only two options:
-            // we can either serialize the key into DER and feed that into the hasher, or we can attempt to hash the key parameters directly.
-            // We could attempt the latter, but frankly it causes a lot of pain for minimal gain, so we don't bother. This incurs an allocation,
-            // but that's ok. We crash if we hit an error here, as there is no way to recover.
+            // Sadly, BoringSSL doesn't provide us with a nice key hashing function, so we serialize the key into DER and
+            // feed that into the hasher. We serialize the public key: `==` (EVP_PKEY_cmp) only compares public keys,
+            // and unlike i2d_PrivateKey, which only supports RSA, EC and DSA keys, i2d_PUBKEY supports every key type
+            // that NIOSSL can load. This incurs an allocation.
             hasher.combine(0)
-            try! NIOSSLPrivateKey.withUnsafeDERBuffer(of: ref) { hasher.combine(bytes: $0) }
+            var der: UnsafeMutablePointer<UInt8>? = nil
+            let length = withExtendedLifetime(self) {
+                i2d_PUBKEY(ref, &der)
+            }
+            // A native key always has a public key that BoringSSL can encode.
+            precondition(length > 0, "Failed to encode the public key of a private key")
+            defer {
+                OPENSSL_free(der)
+            }
+            hasher.combine(bytes: UnsafeRawBufferPointer(start: der, count: Int(length)))
         case .custom(let custom):
             hasher.combine(1)
             custom.hash(into: &hasher)
